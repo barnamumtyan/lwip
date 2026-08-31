@@ -339,10 +339,18 @@ tcp_backlog_accepted(struct tcp_pcb *pcb)
       tcp_unlock(pcb->listener);
       tcp_clear_flags(pcb, TF_BACKLOGPEND);
     }
-  } else if ((pcb->state == SYN_RCVD) && (pcb->listener != NULL)) {
+  } else if ((pcb->flags & TF_SYNCOUNTED) && (pcb->listener != NULL)) {
+    /* This child was admitted through the SYN path and never accepted, so it
+       still holds a slot in the listener's SYN queue. */
     tcp_lock(pcb->listener);
-    LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
-    pcb->listener->syn_pending--;
+    /* Test and clear under the listener lock, the lock the decrement itself
+       runs under, so a completion and a teardown racing the same child
+       decrement once between them. */
+    if (pcb->flags & TF_SYNCOUNTED) {
+      LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
+      pcb->listener->syn_pending--;
+      tcp_clear_flags(pcb, TF_SYNCOUNTED);
+    }
     tcp_unlock(pcb->listener);
   }
 }

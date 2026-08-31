@@ -931,6 +931,12 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
     }
 #if TCP_LISTEN_BACKLOG
     pcb->syn_pending++;
+    /* Mark the child as holding a slot. Its one matching decrement, on
+       completion in tcp_process() or on teardown in tcp_backlog_accepted(),
+       is gated on this flag rather than on the child's state, which neither
+       path reads under the child's own lock. A child created from the
+       syncookie ACK path takes no slot and never gets the flag. */
+    tcp_set_flags(npcb, TF_SYNCOUNTED);
     tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
     iss = tcp_next_iss(npcb);
@@ -1197,8 +1203,12 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed 
 #endif
 #if TCP_LISTEN_BACKLOG
             tcp_lock(pcb->listener);
-            LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
-            pcb->listener->syn_pending--;
+            /* Release the slot only if this child took one. */
+            if (pcb->flags & TF_SYNCOUNTED) {
+              LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
+              pcb->listener->syn_pending--;
+              tcp_clear_flags(pcb, TF_SYNCOUNTED);
+            }
             if (pcb->listener->accepts_pending >= pcb->listener->backlog) {
               LWIP_DEBUGF(TCP_DEBUG, ("tcp_process: listen backlog exceeded for port %"U16_F"\n", pcb->listener->local_port));
               tcp_unlock(pcb->listener);
