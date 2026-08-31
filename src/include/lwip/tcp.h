@@ -277,6 +277,9 @@ struct tcp_pcb {
 #if LWIP_TCP_SACK_OUT
 #define TF_SACK        0x1000U /* Selective ACKs enabled */
 #endif
+#if TCP_LISTEN_BACKLOG
+#define TF_SYNCOUNTED  0x2000U /* child holds a slot in its listener's syn_pending */
+#endif
 
   /* the rest of the fields are in host byte order
      as we have to do some math with them */
