@@ -914,23 +914,32 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
       tcp_unlock(pcb);
       return NULL;
     }
+    /* Take the slot now and release the listener lock before creating the
+       child: tcp_listen_new_conn() waits for the global tcp_mutex to register
+       it, and tcp_mutex must never be waited for while a listener lock is
+       held (tcp_slowtmr() takes listener locks while already holding it). */
+    pcb->syn_pending++;
+    tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
     npcb = tcp_listen_new_conn(pcb, tcphdr, tcp_data, ip_data, tcphdr->seqno);
     if (npcb == NULL) {
 #if TCP_LISTEN_BACKLOG
+      tcp_lock(pcb);
+      LWIP_ASSERT("tcp_listen_input: syn_pending != 0", pcb->syn_pending != 0);
+      pcb->syn_pending--;
       tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
       return NULL;
     }
 #if TCP_LISTEN_BACKLOG
-    pcb->syn_pending++;
     /* Mark the child as holding a slot. Its one matching decrement, on
        completion in tcp_process() or on teardown in tcp_backlog_accepted(),
        is gated on this flag rather than on the child's state, which neither
        path reads under the child's own lock. A child created from the
-       syncookie ACK path takes no slot and never gets the flag. */
+       syncookie ACK path takes no slot and never gets the flag. The child's
+       own lock, held since tcp_listen_new_conn() returned, orders this
+       against the decrements. */
     tcp_set_flags(npcb, TF_SYNCOUNTED);
-    tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
     iss = tcp_next_iss(npcb);
     npcb->snd_wl2 = iss;

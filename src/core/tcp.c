@@ -586,6 +586,47 @@ tcp_close(struct tcp_pcb *pcb)
 
 /**
  * @ingroup tcp_raw
+ * Closes the connection held by the PCB, called with the pcb lock held.
+ *
+ * Same as tcp_close(), for a caller that holds the pcb lock, and a reference
+ * of its own, across the call.  For a LISTEN pcb the lock is dropped around
+ * the close and re-taken before returning, so the caller gets the lock back
+ * exactly as it was on entry.
+ *
+ * Dropping it is a lock ordering requirement.  tcp_close() takes the global
+ * tcp_mutex, and tcp_mutex must be taken before any listener lock, because
+ * tcp_tmr() holds it across tcp_slowtmr(), which blocks on a listener lock in
+ * tcp_pcb_purge() -> tcp_backlog_accepted().  Closing a listen pcb while
+ * holding its lock is the inverse edge, and deadlocks the TCP timer on a
+ * guest with more than one processor.
+ *
+ * It is safe to drop because a listen pcb's lock guards only its backlog
+ * accounting and reads of its addressing fields, none of which the LISTEN arm
+ * of tcp_close_shutdown() touches; everything that arm does touch is
+ * serialised by tcp_mutex.  The pcb cannot be freed meanwhile, as the caller
+ * holds a reference of its own.
+ *
+ * @param pcb the tcp_pcb to close; the caller holds its lock and a reference
+ * @return the tcp_close() result
+ */
+err_t
+tcp_close_locked(struct tcp_pcb *pcb)
+{
+  err_t err;
+
+  LWIP_ERROR("tcp_close_locked: invalid pcb", pcb != NULL, return ERR_ARG);
+  if (pcb->state != LISTEN) {
+    return tcp_close(pcb);
+  }
+  LWIP_ASSERT("tcp_close_locked: caller holds no reference", pcb->refcount > 1);
+  tcp_unlock(pcb);
+  err = tcp_close(pcb);
+  tcp_lock(pcb);
+  return err;
+}
+
+/**
+ * @ingroup tcp_raw
  * Causes all or part of a full-duplex connection of this PCB to be shut down.
  * This doesn't deallocate the PCB unless shutting down both sides!
  * Shutting down both sides is the same as calling tcp_close, so if it succeds
