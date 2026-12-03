@@ -649,9 +649,8 @@ u8_t tcp_syncookie_secret[TCP_SYNCOOKIE_SECRET_SIZE];
  * @return cookie value
  */
 static u32_t
-tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
+tcp_syncookie_calc_epoch(struct tcp_hdr *tcphdr, struct ip_globals *ip_data, u32_t t)
 {
-  u32_t t = (tcp_ticks >> 7);   /* increments every 64 seconds */
   md5_context md_ctx;
   u8_t hash[16];
 
@@ -664,6 +663,15 @@ tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
   md5_update(&md_ctx, tcp_syncookie_secret, TCP_SYNCOOKIE_SECRET_SIZE);
   md5_finish(&md_ctx, hash);
   return (t << 27) | ((*(u32_t *)hash) & 0xffffff);
+}
+
+/* The epoch of a cookie: it increments every 64 seconds (128 ticks of 500 ms). */
+#define TCP_SYNCOOKIE_EPOCH() (tcp_ticks >> 7)
+
+static u32_t
+tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
+{
+  return tcp_syncookie_calc_epoch(tcphdr, ip_data, TCP_SYNCOOKIE_EPOCH());
 }
 
 /**
@@ -734,8 +742,22 @@ static int
 tcp_syncookie_recv(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
 {
   u32_t cookie = tcphdr->ackno - tcphdr->seqno; /* Reverse the sum with seqno done when sending the cookie. */
+  u32_t t = TCP_SYNCOOKIE_EPOCH();
+  u32_t cookie_epoch = cookie >> 27;
 
-  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data))
+  /* Accept a cookie of this epoch or of the one before, as Linux does. A
+     cookie that a client acknowledges just after the epoch steps is still
+     valid. A client whose ACK found no place in the listen queue sends it
+     again after its retransmission timeout, which can cross the step. The
+     top 5 bits of the cookie name its epoch, so one hash is enough. */
+  if (cookie_epoch == (t & 0x1f)) {
+    /* this epoch */
+  } else if (cookie_epoch == ((t - 1) & 0x1f)) {
+    t = t - 1;
+  } else {
+    return -1;
+  }
+  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc_epoch(tcphdr, ip_data, t))
     return (cookie >> 24) & 0x07;
   else
     return -1;
