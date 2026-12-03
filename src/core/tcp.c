@@ -184,6 +184,14 @@ struct tcp_pcb **const tcp_pcb_lists[] = {&tcp_listen_pcbs.pcbs, &tcp_bound_pcbs
 
 sys_lock_t tcp_mutex;
 
+/* The 4-tuple index of tcp_active_pcbs and tcp_tw_pcbs. Each bucket is a
+   chain of pcbs through hash_next. The remote peer chooses the remote address
+   and port, so the hash is keyed with a secret that is random at boot
+   (SipHash-1-3): a peer cannot choose tuples that fall in one bucket. */
+#define TCP_DEMUX_BUCKETS ((u32_t)1 << TCP_DEMUX_HASH_BITS)
+static struct tcp_pcb *tcp_demux_buckets[TCP_DEMUX_BUCKETS];
+static u64_t tcp_demux_key[2];
+
 /** Timer counter to handle calling slow-timer from tcp_tmr() */
 static u8_t tcp_timer;
 static u8_t tcp_timer_ctr;
@@ -207,6 +215,155 @@ tcp_init(void)
   for (int i = 0; i < TCP_SYNCOOKIE_SECRET_SIZE / sizeof(u32_t); i++)
     *(((u32_t *)tcp_syncookie_secret) + i) = LWIP_RAND();
 #endif
+#ifdef LWIP_RAND
+  for (int i = 0; i < 2; i++)
+    tcp_demux_key[i] = ((u64_t)LWIP_RAND() << 32) | LWIP_RAND();
+#endif /* LWIP_RAND */
+}
+
+#define TCP_DEMUX_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define TCP_DEMUX_SIPROUND(v0, v1, v2, v3) do { \
+    v0 += v1; v1 = TCP_DEMUX_ROTL(v1, 13); v1 ^= v0; v0 = TCP_DEMUX_ROTL(v0, 32); \
+    v2 += v3; v3 = TCP_DEMUX_ROTL(v3, 16); v3 ^= v2; \
+    v0 += v3; v3 = TCP_DEMUX_ROTL(v3, 21); v3 ^= v0; \
+    v2 += v1; v1 = TCP_DEMUX_ROTL(v1, 17); v1 ^= v2; v2 = TCP_DEMUX_ROTL(v2, 32); \
+  } while (0)
+
+/* SipHash-1-3 of count 64-bit words under tcp_demux_key. */
+static u64_t
+tcp_demux_siphash(const u64_t *words, u32_t count)
+{
+  u64_t v0 = tcp_demux_key[0] ^ 0x736f6d6570736575ULL;
+  u64_t v1 = tcp_demux_key[1] ^ 0x646f72616e646f6dULL;
+  u64_t v2 = tcp_demux_key[0] ^ 0x6c7967656e657261ULL;
+  u64_t v3 = tcp_demux_key[1] ^ 0x7465646279746573ULL;
+  u64_t last = (u64_t)(count * 8) << 56;
+  for (u32_t i = 0; i < count; i++) {
+    v3 ^= words[i];
+    TCP_DEMUX_SIPROUND(v0, v1, v2, v3);
+    v0 ^= words[i];
+  }
+  v3 ^= last;
+  TCP_DEMUX_SIPROUND(v0, v1, v2, v3);
+  v0 ^= last;
+  v2 ^= 0xff;
+  TCP_DEMUX_SIPROUND(v0, v1, v2, v3);
+  TCP_DEMUX_SIPROUND(v0, v1, v2, v3);
+  TCP_DEMUX_SIPROUND(v0, v1, v2, v3);
+  return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/* The bucket of a 4-tuple. Two tuples that ip_addr_cmp() finds equal give the
+   same bucket: the hash reads the IPv6 words of an IPv6 address and the IPv4
+   word of any other, as ip_addr_cmp() compares them. */
+static struct tcp_pcb **
+tcp_demux_bucket(const ip_addr_t *local_ip, u16_t local_port,
+                 const ip_addr_t *remote_ip, u16_t remote_port)
+{
+  u64_t words[5];
+  u32_t count;
+  words[0] = ((u64_t)local_port << 16) | remote_port;
+#if LWIP_IPV6
+  if (IP_IS_V6(local_ip) && IP_IS_V6(remote_ip)) {
+    const u32_t *local = ip_2_ip6(local_ip)->addr;
+    const u32_t *remote = ip_2_ip6(remote_ip)->addr;
+    words[1] = ((u64_t)local[0] << 32) | local[1];
+    words[2] = ((u64_t)local[2] << 32) | local[3];
+    words[3] = ((u64_t)remote[0] << 32) | remote[1];
+    words[4] = ((u64_t)remote[2] << 32) | remote[3];
+    count = 5;
+  } else
+#endif /* LWIP_IPV6 */
+  {
+    words[1] = ((u64_t)ip4_addr_get_u32(ip_2_ip4(local_ip)) << 32) |
+               ip4_addr_get_u32(ip_2_ip4(remote_ip));
+    count = 2;
+  }
+  return &tcp_demux_buckets[tcp_demux_siphash(words, count) & (TCP_DEMUX_BUCKETS - 1)];
+}
+
+/**
+ * Put a pcb at the head of tcp_active_pcbs or tcp_tw_pcbs and into the 4-tuple
+ * hash. The caller holds tcp_mutex, and the pcb is on no list. The 4-tuple of
+ * the pcb must not change until tcp_demux_rmv().
+ */
+void
+tcp_demux_reg(struct tcp_pcb **list, struct tcp_pcb *pcb)
+{
+  struct tcp_pcb **bucket;
+  LWIP_ASSERT("tcp_demux_reg: active or TIME-WAIT list",
+              list == &tcp_active_pcbs || list == &tcp_tw_pcbs);
+  LWIP_ASSERT("tcp_demux_reg: already on a list", pcb->demux_list == NULL);
+  LWIP_ASSERT("tcp_demux_reg: pcb->state != CLOSED", pcb->state != CLOSED);
+
+  pcb->next = *list;
+  if (pcb->next != NULL) {
+    pcb->next->list_pprev = &pcb->next;
+  }
+  pcb->list_pprev = list;
+  *list = pcb;
+  pcb->demux_list = list;
+
+  bucket = tcp_demux_bucket(&pcb->local_ip, pcb->local_port, &pcb->remote_ip, pcb->remote_port);
+  pcb->hash_next = *bucket;
+  if (pcb->hash_next != NULL) {
+    pcb->hash_next->hash_pprev = &pcb->hash_next;
+  }
+  pcb->hash_pprev = bucket;
+  *bucket = pcb;
+
+  tcp_timer_needed();
+}
+
+/**
+ * Take a pcb off list and out of the 4-tuple hash, in constant time. The
+ * caller holds tcp_mutex. A pcb that is not on list is left as it is, as
+ * TCP_RMV() leaves it.
+ */
+void
+tcp_demux_rmv(struct tcp_pcb **list, struct tcp_pcb *pcb)
+{
+  if (pcb->demux_list != list) {
+    return;
+  }
+  *pcb->list_pprev = pcb->next;
+  if (pcb->next != NULL) {
+    pcb->next->list_pprev = pcb->list_pprev;
+  }
+  *pcb->hash_pprev = pcb->hash_next;
+  if (pcb->hash_next != NULL) {
+    pcb->hash_next->hash_pprev = pcb->hash_pprev;
+  }
+  pcb->next = NULL;
+  pcb->list_pprev = NULL;
+  pcb->hash_next = NULL;
+  pcb->hash_pprev = NULL;
+  pcb->demux_list = NULL;
+}
+
+/**
+ * Find the pcb on list (tcp_active_pcbs or tcp_tw_pcbs) of a 4-tuple, for a
+ * segment that came in on netif_idx. The caller holds tcp_mutex. The match is
+ * the one of the list walk that this replaces: the ports, the addresses by
+ * ip_addr_cmp(), and the netif when the pcb is bound to one.
+ */
+struct tcp_pcb *
+tcp_demux_find(struct tcp_pcb **list, u8_t netif_idx,
+               const ip_addr_t *local_ip, u16_t local_port,
+               const ip_addr_t *remote_ip, u16_t remote_port)
+{
+  struct tcp_pcb *pcb = *tcp_demux_bucket(local_ip, local_port, remote_ip, remote_port);
+  for (; pcb != NULL; pcb = pcb->hash_next) {
+    if (pcb->demux_list == list &&
+        (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_idx) &&
+        pcb->remote_port == remote_port &&
+        pcb->local_port == local_port &&
+        ip_addr_cmp(&pcb->remote_ip, remote_ip) &&
+        ip_addr_cmp(&pcb->local_ip, local_ip)) {
+      return pcb;
+    }
+  }
+  return NULL;
 }
 
 /** Free a tcp pcb */
@@ -1479,6 +1636,7 @@ tcp_slowtmr(void)
     /* If the PCB should be removed, do it. */
     if (pcb_remove) {
       struct tcp_pcb *pcb2;
+      struct tcp_pcb *next = pcb->next;
 #if LWIP_CALLBACK_API
       tcp_err_fn err_fn = pcb->errf;
 #endif /* LWIP_CALLBACK_API */
@@ -1486,14 +1644,7 @@ tcp_slowtmr(void)
       enum tcp_state last_state;
       tcp_pcb_purge(pcb);
       /* Remove PCB from tcp_active_pcbs list. */
-      if (prev != NULL) {
-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
-        prev->next = pcb->next;
-      } else {
-        /* This PCB was the first. */
-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_active_pcbs", tcp_active_pcbs == pcb);
-        tcp_active_pcbs = pcb->next;
-      }
+      tcp_demux_rmv(&tcp_active_pcbs, pcb);
 
       if (pcb_reset) {
         tcp_rst(pcb, pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
@@ -1503,7 +1654,7 @@ tcp_slowtmr(void)
       err_arg = pcb->callback_arg;
       last_state = pcb->state;
       pcb2 = pcb;
-      pcb = pcb->next;
+      pcb = next;
       tcp_unlock(pcb2);
       tcp_free(pcb2);
 
@@ -1530,9 +1681,9 @@ tcp_slowtmr(void)
 
 
   /* Steps through all of the TIME-WAIT PCBs. */
-  prev = NULL;
   pcb = tcp_tw_pcbs;
   while (pcb != NULL) {
+    struct tcp_pcb *next = pcb->next;
     LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
     pcb_remove = 0;
 
@@ -1543,25 +1694,13 @@ tcp_slowtmr(void)
 
     /* If the PCB should be removed, do it. */
     if (pcb_remove && tcp_trylock(pcb)) {
-      struct tcp_pcb *pcb2;
       tcp_pcb_purge(pcb);
       /* Remove PCB from tcp_tw_pcbs list. */
-      if (prev != NULL) {
-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_tw_pcbs", pcb != tcp_tw_pcbs);
-        prev->next = pcb->next;
-      } else {
-        /* This PCB was the first. */
-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_tw_pcbs", tcp_tw_pcbs == pcb);
-        tcp_tw_pcbs = pcb->next;
-      }
-      pcb2 = pcb;
-      pcb = pcb->next;
-      tcp_unlock(pcb2);
-      tcp_free(pcb2);
-    } else {
-      prev = pcb;
-      pcb = pcb->next;
+      tcp_demux_rmv(&tcp_tw_pcbs, pcb);
+      tcp_unlock(pcb);
+      tcp_free(pcb);
     }
+    pcb = next;
   }
 }
 
@@ -2316,7 +2455,11 @@ tcp_pcb_remove(struct tcp_pcb **pcblist, struct tcp_pcb *pcb)
   LWIP_ASSERT("tcp_pcb_remove: invalid pcb", pcb != NULL);
   LWIP_ASSERT("tcp_pcb_remove: invalid pcblist", pcblist != NULL);
 
-  TCP_RMV(pcblist, pcb);
+  if (pcblist == &tcp_active_pcbs || pcblist == &tcp_tw_pcbs) {
+    tcp_demux_rmv(pcblist, pcb);
+  } else {
+    TCP_RMV(pcblist, pcb);
+  }
 
   tcp_pcb_purge(pcb);
 
