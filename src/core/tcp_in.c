@@ -1007,17 +1007,22 @@ tcp_timewait_input(struct tcp_pcb *pcb, struct tcp_hdr *tcphdr, struct tcp_input
 
   /* - fourth, check the SYN bit, */
   if (tcp_data->flags & TCP_SYN) {
+    if (!(tcp_data->flags & TCP_ACK) && TCP_SEQ_GT(tcphdr->seqno, pcb->rcv_nxt)) {
+      /* RFC 1122 4.2.2.13: a connection in TIME-WAIT state may accept a new SYN from the remote TCP
+       * to reopen the connection directly from TIME-WAIT state, if it assigns its initial sequence
+       * number for the new connection to be larger than the largest sequence number it used on the
+       * previous connection incarnation.
+       * Test this before the window: a new SYN can be above rcv_nxt and still inside the window when
+       * the client uses the port again a few ms later. A duplicate SYN of the old connection cannot be
+       * above rcv_nxt, because rcv_nxt is past the old SYN and the old FIN. Linux does the same
+       * (tcp_timewait_state_process, TCP_TW_SYN). */
+      return 0; /* segment to be matched against PCBs listening for incoming connections */
+    }
     /* If an incoming segment is not acceptable, an acknowledgment
        should be sent in reply */
     if (TCP_SEQ_BETWEEN(tcphdr->seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd)) {
       /* If the SYN is in the window it is an error, send a reset */
       rst = true;
-    } else if (!(tcp_data->flags & TCP_ACK) && TCP_SEQ_GT(tcphdr->seqno, pcb->rcv_nxt)) {
-      /* RFC 1122 4.2.2.13: a connection in TIME-WAIT state may accept a new SYN from the remote TCP
-       * to reopen the connection directly from TIME-WAIT state, if it assigns its initial sequence
-       * number for the new connection to be larger than the largest sequence number it used on the
-       * previous connection incarnation. */
-      return 0; /* segment to be matched against PCBs listening for incoming connections */
     }
   } else if (tcp_data->flags & TCP_FIN) {
     /* - eighth, check the FIN bit: Remain in the TIME-WAIT state.
