@@ -498,6 +498,15 @@ tcp_input(struct pbuf *p, struct ip_globals *ip_data)
               pbuf_free(rest);
             }
 #endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+            /* A FIN in the same segment has already moved the pcb to
+               TIME_WAIT, and tcp_abandon sends no RST for a TIME_WAIT pcb
+               (tcp_kill_timewait relies on that). Send the RST here, or the
+               peer stays in LAST_ACK and gets its RST from the listener
+               only after retransmissions. */
+            if (pcb->state == TIME_WAIT) {
+              tcp_rst(pcb, pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
+                      pcb->local_port, pcb->remote_port);
+            }
             tcp_abort(pcb);
             goto aborted;
           }
