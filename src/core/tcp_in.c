@@ -847,12 +847,30 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
 
     if ((mss_idx >= 0) && (mss_idx < sizeof(msstab) / sizeof(msstab[0]))) {
       LWIP_DEBUGF(TCP_DEBUG, ("TCP connection established %"U16_F" -> %"U16_F".\n", tcphdr->src, tcphdr->dest));
+      /* A syncookie child takes a place in the listen queue as a SYN does
+         (see the SYN branch below). With no free place, the ACK is dropped
+         with no RST: the client sends its segment again, and the cookie
+         admits it when a place is free. */
+      tcp_lock(pcb);
+      if (pcb->accepts_pending + pcb->syn_pending >= pcb->backlog) {
+        tcp_unlock(pcb);
+        LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: no place for syncookie ACK on port %"U16_F"\n", tcphdr->dest));
+        return NULL;
+      }
+      pcb->syn_pending++;
+      tcp_unlock(pcb);
       npcb = tcp_listen_new_conn(pcb, tcphdr, tcp_data, ip_data, tcphdr->seqno - 1);
       if (npcb) {
+        tcp_set_flags(npcb, TF_SYNCOUNTED);
         /* Set lastack to (ackno - 1) so that tcp_process() will recognize the ackno as valid. */
         npcb->lastack = npcb->snd_wl2 = tcphdr->ackno - 1;
         npcb->snd_nxt = npcb->snd_lbb = tcphdr->ackno;
         npcb->mss = msstab[mss_idx];
+      } else {
+        tcp_lock(pcb);
+        LWIP_ASSERT("tcp_listen_input: syn_pending != 0", pcb->syn_pending != 0);
+        pcb->syn_pending--;
+        tcp_unlock(pcb);
       }
       return npcb;
     }
@@ -865,13 +883,21 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
   } else if (tcp_data->flags & TCP_SYN) {
     LWIP_DEBUGF(TCP_DEBUG, ("TCP connection request %"U16_F" -> %"U16_F".\n", tcphdr->src, tcphdr->dest));
 #if TCP_LISTEN_BACKLOG
+    /* Each admitted SYN reserves its place in the listen queue at once:
+       accepts_pending (the children in the queue) plus syn_pending (the
+       children in handshake, each with TF_SYNCOUNTED) never pass the
+       backlog. So a handshake that completes always finds a place, and lwIP
+       never resets a connection that the client already sees as open.
+       A full queue drops the SYN, and the client sends it again. A queue
+       whose places are all reserved answers with a syncookie, which takes
+       a place only when its ACK comes and a place is free. */
     tcp_lock(pcb);
     if (pcb->accepts_pending >= pcb->backlog) {
       tcp_unlock(pcb);
       LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: listen backlog exceeded for port %"U16_F"\n", tcphdr->dest));
       return NULL;
     }
-    if (pcb->syn_pending >= pcb->backlog) {
+    if (pcb->accepts_pending + pcb->syn_pending >= pcb->backlog) {
       LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: syn queue length exceeded for port %"U16_F"\n", tcphdr->dest));
       tcp_syncookie_send(pcb, tcphdr, tcp_data, ip_data);
       tcp_unlock(pcb);
@@ -895,13 +921,13 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
       return NULL;
     }
 #if TCP_LISTEN_BACKLOG
-    /* Mark the child as holding a slot. Its one matching decrement, on
-       completion in tcp_process() or on teardown in tcp_backlog_accepted(),
-       is gated on this flag rather than on the child's state, which neither
-       path reads under the child's own lock. A child created from the
-       syncookie ACK path takes no slot and never gets the flag. The child's
-       own lock, held since tcp_listen_new_conn() returned, orders this
-       against the decrements. */
+    /* Mark the child as holding a slot. Its one matching decrement, after
+       the accept callback in tcp_process() or on teardown in
+       tcp_backlog_accepted(), is gated on this flag rather than on the
+       child's state, which neither path reads under the child's own lock.
+       A child created from the syncookie ACK path takes a slot the same
+       way. The child's own lock, held since tcp_listen_new_conn() returned,
+       orders this against the decrements. */
     tcp_set_flags(npcb, TF_SYNCOUNTED);
 #endif /* TCP_LISTEN_BACKLOG */
     iss = tcp_next_iss(npcb);
@@ -1167,23 +1193,44 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed 
             LWIP_ASSERT("pcb->listener->accept != NULL", pcb->listener->accept != NULL);
 #endif
 #if TCP_LISTEN_BACKLOG
+            /* A child with TF_SYNCOUNTED reserved its place when it was
+               admitted, so the queue has room for it. A child without one
+               (none is made so now) needs a free place. If it has none, it
+               is dropped with no RST: the client sees an open connection,
+               and a RST would end it in the middle. */
+            int has_place;
             tcp_lock(pcb->listener);
-            /* Release the slot only if this child took one. */
             if (pcb->flags & TF_SYNCOUNTED) {
-              LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
-              pcb->listener->syn_pending--;
-              tcp_clear_flags(pcb, TF_SYNCOUNTED);
-            }
-            if (pcb->listener->accepts_pending >= pcb->listener->backlog) {
-              LWIP_DEBUGF(TCP_DEBUG, ("tcp_process: listen backlog exceeded for port %"U16_F"\n", pcb->listener->local_port));
-              tcp_unlock(pcb->listener);
-              tcp_abort(pcb);
-              return ERR_ABRT;
+              has_place = pcb->listener->accepts_pending < pcb->listener->backlog;
+            } else {
+              has_place = pcb->listener->accepts_pending + pcb->listener->syn_pending < pcb->listener->backlog;
             }
             tcp_unlock(pcb->listener);
+            if (!has_place) {
+              LWIP_DEBUGF(TCP_DEBUG, ("tcp_process: listen backlog exceeded for port %"U16_F"\n", pcb->listener->local_port));
+              tcp_abandon(pcb, 0);
+              return ERR_ABRT;
+            }
 #endif /* TCP_LISTEN_BACKLOG */
             /* Call the accept function. */
             TCP_EVENT_ACCEPT(pcb->listener, pcb, pcb->callback_arg, ERR_OK, err);
+#if TCP_LISTEN_BACKLOG
+            /* Release the place only now, when the program's queue holds the
+               child and counts it in accepts_pending. Released before the
+               callback, a SYN could take the place in between, and the queue
+               would hold one more child than the backlog. A failed callback
+               aborts the child below, and the abort releases the place
+               (tcp_backlog_accepted). */
+            if ((err == ERR_OK) && (pcb->listener != NULL)) {
+              tcp_lock(pcb->listener);
+              if (pcb->flags & TF_SYNCOUNTED) {
+                LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
+                pcb->listener->syn_pending--;
+                tcp_clear_flags(pcb, TF_SYNCOUNTED);
+              }
+              tcp_unlock(pcb->listener);
+            }
+#endif /* TCP_LISTEN_BACKLOG */
           }
           if (err != ERR_OK) {
             /* If the accept function returns with an error, we abort
