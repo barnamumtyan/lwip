@@ -1254,6 +1254,17 @@
 #endif
 
 /**
+ * TCP_DEMUX_HASH_BITS: log2 of the number of buckets of the hash table that
+ * finds the active or TIME-WAIT pcb of an incoming segment by its 4-tuple.
+ * The table is a static array of pointers, 8 << TCP_DEMUX_HASH_BITS bytes on
+ * a 64-bit target. A lookup costs one bucket chain, about
+ * (active + TIME-WAIT pcbs) >> TCP_DEMUX_HASH_BITS pcbs.
+ */
+#if !defined TCP_DEMUX_HASH_BITS || defined __DOXYGEN__
+#define TCP_DEMUX_HASH_BITS             14
+#endif
+
+/**
  * TCP_QUEUE_OOSEQ==1: TCP will queue segments that arrive out of order.
  * Define to 0 if your device is low on memory.
  */

@@ -423,20 +423,23 @@ extern sys_lock_t tcp_mutex;
 
 #endif /* LWIP_DEBUG */
 
-void tcp_active_hash_add(struct tcp_pcb *pcb);
-void tcp_active_hash_remove(struct tcp_pcb *pcb);
-struct tcp_pcb *tcp_active_hash_first(const ip_addr_t *remote_ip, u16_t remote_port, u16_t local_port);
+/* tcp_active_pcbs and tcp_tw_pcbs are changed only by these two functions,
+   under tcp_mutex. Each keeps the list and the 4-tuple hash as one fact.
+   TCP_REG and TCP_RMV are for tcp_bound_pcbs and the listen list. */
+void tcp_demux_reg(struct tcp_pcb **list, struct tcp_pcb *pcb);
+void tcp_demux_rmv(struct tcp_pcb **list, struct tcp_pcb *pcb);
+struct tcp_pcb *tcp_demux_find(struct tcp_pcb **list, u8_t netif_idx,
+                               const ip_addr_t *local_ip, u16_t local_port,
+                               const ip_addr_t *remote_ip, u16_t remote_port);
 
 #define TCP_REG_ACTIVE(npcb)                       \
   do {                                             \
-    TCP_REG(&tcp_active_pcbs, npcb);               \
-    tcp_active_hash_add(npcb);                     \
+    tcp_demux_reg(&tcp_active_pcbs, npcb);         \
   } while (0)
 
 #define TCP_RMV_ACTIVE(npcb)                       \
   do {                                             \
-    tcp_active_hash_remove(npcb);                  \
-    TCP_RMV(&tcp_active_pcbs, npcb);               \
+    tcp_demux_rmv(&tcp_active_pcbs, npcb);         \
   } while (0)
 
 #define TCP_PCB_REMOVE_ACTIVE(pcb)                 \

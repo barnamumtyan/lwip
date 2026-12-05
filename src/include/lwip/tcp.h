@@ -250,10 +250,15 @@ struct tcp_pcb {
   /* ports are in host byte order */
   u16_t remote_port;
 
-  /* hash chain link; valid while hashed is set */
+  /* Membership of tcp_active_pcbs or tcp_tw_pcbs and of the 4-tuple hash
+     (tcp_demux_reg, tcp_demux_rmv, tcp_demux_find in tcp.c), under tcp_mutex.
+     demux_list is the list the pcb is on, or NULL. list_pprev and hash_pprev
+     point at the pointer that points at this pcb, so that a removal does not
+     walk a list. */
+  struct tcp_pcb **demux_list;
+  struct tcp_pcb **list_pprev;
   struct tcp_pcb *hash_next;
-  u16_t hash_idx;
-  u8_t hashed;
+  struct tcp_pcb **hash_pprev;
 
   tcpflags_t flags;
 #define TF_ACK_DELAY   0x01U   /* Delayed ACK. */

@@ -248,28 +248,17 @@ tcp_input(struct pbuf *p, struct ip_globals *ip_data)
   }
 
   /* Demultiplex an incoming segment. First, we check if it is destined
-     for an active connection. */
-
+     for an active connection. The 4-tuple hash finds it in one bucket
+     (tcp_demux_find), not by a walk of tcp_active_pcbs. */
   SYS_ARCH_LOCK(&tcp_mutex);
-  for (pcb = tcp_active_hash_first(&ip_data->current_iphdr_src, tcphdr->src, tcphdr->dest);
-       pcb != NULL; pcb = pcb->hash_next) {
+  pcb = tcp_demux_find(&tcp_active_pcbs, netif_get_index(ip_data->current_input_netif),
+                       &ip_data->current_iphdr_dest, tcphdr->dest,
+                       &ip_data->current_iphdr_src, tcphdr->src);
+  if (pcb != NULL) {
     LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
     LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
     LWIP_ASSERT("tcp_input: active pcb->state != LISTEN", pcb->state != LISTEN);
-
-    /* check if PCB is bound to specific netif */
-    if ((pcb->netif_idx != NETIF_NO_INDEX) &&
-        (pcb->netif_idx != netif_get_index(ip_data->current_input_netif))) {
-      continue;
-    }
-
-    if (pcb->remote_port == tcphdr->src &&
-        pcb->local_port == tcphdr->dest &&
-        ip_addr_cmp(&pcb->remote_ip, &ip_data->current_iphdr_src) &&
-        ip_addr_cmp(&pcb->local_ip, &ip_data->current_iphdr_dest)) {
-      tcp_ref(pcb);
-      break;
-    }
+    tcp_ref(pcb);
   }
 
   if (pcb != NULL) {
@@ -284,51 +273,35 @@ tcp_input(struct pbuf *p, struct ip_globals *ip_data)
     }
   }
   if (pcb == NULL) {
-    struct tcp_pcb *tw_pcb = NULL, *tw_pcb_prev = NULL;
+    struct tcp_pcb *tw_pcb = NULL;
 
     /* If it did not go to an active connection, we check the connections
-       in the TIME-WAIT state. */
-    for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
+       in the TIME-WAIT state, by the same hash. */
+    pcb = tcp_demux_find(&tcp_tw_pcbs, netif_get_index(ip_data->current_input_netif),
+                         &ip_data->current_iphdr_dest, tcphdr->dest,
+                         &ip_data->current_iphdr_src, tcphdr->src);
+    if (pcb != NULL) {
+      int consumed;
       LWIP_ASSERT("tcp_input: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
-
-      /* check if PCB is bound to specific netif */
-      if ((pcb->netif_idx != NETIF_NO_INDEX) &&
-          (pcb->netif_idx != netif_get_index(ip_data->current_input_netif))) {
-        tw_pcb_prev = pcb;
-        continue;
+      LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
+#ifdef LWIP_HOOK_TCP_INPACKET_PCB
+      if (LWIP_HOOK_TCP_INPACKET_PCB(pcb, tcphdr, tcphdr_optlen, tcphdr_opt1len,
+                                     tcphdr_opt2, p) == ERR_OK)
+#endif
+      {
+        consumed = tcp_timewait_input(pcb, tcphdr, &tcp_data, ip_data);
       }
-
-      if (pcb->remote_port == tcphdr->src &&
-          pcb->local_port == tcphdr->dest &&
-          ip_addr_cmp(&pcb->remote_ip, &ip_data->current_iphdr_src) &&
-          ip_addr_cmp(&pcb->local_ip, &ip_data->current_iphdr_dest)) {
-        int consumed;
-
-        /* We don't really care enough to move this PCB to the front
-           of the list since we are not very likely to receive that
-           many segments for connections in TIME-WAIT. */
-        LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
 #ifdef LWIP_HOOK_TCP_INPACKET_PCB
-        if (LWIP_HOOK_TCP_INPACKET_PCB(pcb, tcphdr, tcphdr_optlen, tcphdr_opt1len,
-                                       tcphdr_opt2, p) == ERR_OK)
+      else {
+        SYS_ARCH_UNLOCK(&tcp_mutex);
+        consumed = 1;
+      }
 #endif
-        {
-          consumed = tcp_timewait_input(pcb, tcphdr, &tcp_data, ip_data);
-        }
-#ifdef LWIP_HOOK_TCP_INPACKET_PCB
-        else {
-          SYS_ARCH_UNLOCK(&tcp_mutex);
-          consumed = 1;
-        }
-#endif
-        if (!consumed) {
-          tw_pcb = pcb;
-          break;
-        }
+      if (consumed) {
         pbuf_free(p);
         return;
       }
-      tw_pcb_prev = pcb;
+      tw_pcb = pcb;
     }
 
     /* Finally, if we still did not get a match, we check all PCBs that
@@ -391,10 +364,7 @@ tcp_input(struct pbuf *p, struct ip_globals *ip_data)
       }
       if (tw_pcb) {
           /* Remove PCB from tcp_tw_pcbs list. */
-          if (tw_pcb_prev != NULL)
-            tw_pcb_prev->next = tw_pcb->next;
-          else
-            tcp_tw_pcbs = pcb->next;
+          tcp_demux_rmv(&tcp_tw_pcbs, tw_pcb);
           tcp_free(tw_pcb);
       }
       tcp_lpcb_ref(lpcb);
@@ -1281,7 +1251,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed 
           SYS_ARCH_LOCK(&tcp_mutex);
           TCP_RMV_ACTIVE(pcb);
           pcb->state = TIME_WAIT;
-          TCP_REG(&tcp_tw_pcbs, pcb);
+          tcp_demux_reg(&tcp_tw_pcbs, pcb);
           SYS_ARCH_UNLOCK(&tcp_mutex);
         } else {
           tcp_ack_now(pcb);
@@ -1301,7 +1271,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed 
         SYS_ARCH_LOCK(&tcp_mutex);
         TCP_RMV_ACTIVE(pcb);
         pcb->state = TIME_WAIT;
-        TCP_REG(&tcp_tw_pcbs, pcb);
+        tcp_demux_reg(&tcp_tw_pcbs, pcb);
         SYS_ARCH_UNLOCK(&tcp_mutex);
       }
       break;
@@ -1313,7 +1283,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed 
         SYS_ARCH_LOCK(&tcp_mutex);
         TCP_RMV_ACTIVE(pcb);
         pcb->state = TIME_WAIT;
-        TCP_REG(&tcp_tw_pcbs, pcb);
+        tcp_demux_reg(&tcp_tw_pcbs, pcb);
         SYS_ARCH_UNLOCK(&tcp_mutex);
       }
       break;
